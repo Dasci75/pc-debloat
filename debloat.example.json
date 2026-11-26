@@ -1,0 +1,41 @@
+{
+  "_readme": "Copy this file to debloat.json and keep only what YOU want removed. Every list may be empty. Run .\\debloat.ps1 -Scan first to see what is on your PC.",
+
+  "createRestorePoint": true,
+
+  "closeProcesses": ["Overwolf", "LetsView"],
+
+  "disableStartup": ["Overwolf", "EpicGamesLauncher", "Steam", "Discord", "MicrosoftEdgeAutoLaunch_*"],
+
+  "disableServices": ["AdobeARMservice", "Bonjour Service", "chromoting", "SQLTELEMETRY*", "SSASTELEMETRY*"],
+
+  "disableScheduledTasks": ["Adobe Acrobat Update Task"],
+
+  "uninstallPrograms": [
+    "^Microsoft Silverlight",
+    "^Teams Machine-Wide Installer",
+    "^Microsoft \\.NET (Core )?Runtime - (3\\.1|5\\.0)\\."
+  ],
+
+  "removeStoreApps": ["Microsoft.BingNews", "Microsoft.GetHelp", "Microsoft.ZuneVideo"],
+
+  "deletePaths": [
+    "%LOCALAPPDATA%\\CrashDumps"
+  ],
+
+  "cleanup": {
+    "tempFiles": true,
+    "recycleBin": false,
+    "devCaches": false,
+    "dockerPrune": false,
+    "downloadsInstallers": false,
+    "downloadsDuplicates": false,
+    "disableHibernation": false,
+    "windowsUpdateCleanup": true
+  },
+
+  "wslConfig": {
+    "memory": "",
+    "processors": ""
+  }
+}

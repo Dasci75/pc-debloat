@@ -1,0 +1,352 @@
+<#
+.SYNOPSIS
+    Safe, config-driven Windows debloat script.
+
+.DESCRIPTION
+    1. Run with -Scan to get a report of what is installed, what starts with Windows,
+       which services run in the background and which folders are the biggest.
+    2. Copy debloat.example.json to debloat.json and turn on only what you want removed.
+    3. Run without -Apply: a dry run that only shows what WOULD happen.
+    4. Run with -Apply (as Administrator) to actually do it. A System Restore point is
+       created first and everything is logged.
+
+.PARAMETER Scan
+    Write a read-only report (scan-report.txt) and exit.
+
+.PARAMETER Config
+    Path to the JSON config. Default: debloat.json next to this script.
+
+.PARAMETER Apply
+    Actually make changes. Without it the script only prints the plan.
+
+.PARAMETER NoFolderSizes
+    With -Scan: skip measuring folder sizes (much faster).
+
+.PARAMETER Force
+    Skip the "type YES" confirmation when using -Apply.
+
+.EXAMPLE
+    .\debloat.ps1 -Scan
+    .\debloat.ps1                     # dry run with debloat.json
+    .\debloat.ps1 -Apply              # do it (run as Administrator)
+#>
+[CmdletBinding()]
+param(
+    [switch]$Scan,
+    [string]$Config,
+    [switch]$Apply,
+    [switch]$Force,
+    [switch]$NoFolderSizes
+)
+
+$ErrorActionPreference = 'Continue'
+$ConfirmPreference = 'None'
+$Root = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+if (-not $Config) { $Config = Join-Path $Root 'debloat.json' }
+
+# ------------------------------------------------------------------ output helpers
+function Write-Section([string]$Text) { Write-Host "`n==== $Text ====" -ForegroundColor Cyan }
+function Write-Item([string]$Text) { Write-Host "  $Text" }
+function Write-Plan([string]$Text) {
+    if ($Apply) { Write-Host "  $Text" } else { Write-Host "  [dry run] would: $Text" -ForegroundColor Yellow }
+}
+function Write-Warn([string]$Text) { Write-Host "  ! $Text" -ForegroundColor DarkYellow }
+
+function Expand-PathText([string]$Path) {
+    # Supports %ENV% style and $env:NAME style variables in config paths.
+    $p = [Environment]::ExpandEnvironmentVariables($Path)
+    return [regex]::Replace($p, '\$env:([A-Za-z_][A-Za-z0-9_()]*)', { param($m) [Environment]::GetEnvironmentVariable($m.Groups[1].Value) })
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ------------------------------------------------------------------ installed programs
+$UninstallKeys = @(
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+function Get-InstalledProgram {
+    Get-ItemProperty $UninstallKeys -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName }
+}
+
+function Split-CommandLine([string]$CommandLine) {
+    if ($CommandLine -match '^\s*"([^"]+)"\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+    if ($CommandLine -match '^\s*(.+?\.exe)\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+    return @($null, $null)
+}
+
+function Get-SilentUninstallCommand($Program) {
+    $u = $Program.UninstallString
+    if ($u -match '(?i)msiexec' -and $u -match '(\{[0-9A-Fa-f\-]{36}\})') {
+        return @('msiexec.exe', "/x $($Matches[1]) /qn /norestart")
+    }
+    if ($Program.QuietUninstallString) { return (Split-CommandLine $Program.QuietUninstallString) }
+    if (-not $u) { return @($null, $null) }
+    $exe, $argList = Split-CommandLine $u
+    if (-not $exe) { return @($null, $null) }
+    if ($exe -match '(?i)unins\d*\.exe$') { $argList += ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }       # Inno Setup
+    elseif ($exe -match '(?i)\\Package Cache\\') { $argList += ' /uninstall /quiet /norestart' }          # WiX bundles
+    elseif ($exe -match '(?i)OfficeClickToRun') { $argList += ' DisplayLevel=False' }                     # Office language packs
+    elseif ($exe -match '(?i)\\Update\.exe$') { $argList += ' --uninstall -s' }                           # Squirrel
+    else { $argList += ' /S' }                                                                            # NSIS and most others
+    return @($exe, $argList.Trim())
+}
+
+function Invoke-ProgramUninstall($Program) {
+    $exe, $argList = Get-SilentUninstallCommand $Program
+    if (-not $exe) { Write-Warn "no uninstaller found for '$($Program.DisplayName)'"; return }
+    Write-Plan "uninstall '$($Program.DisplayName)'"
+    if (-not $Apply) { return }
+    try {
+        $p = if ($argList) { Start-Process -FilePath $exe -ArgumentList $argList -PassThru -ErrorAction Stop }
+             else { Start-Process -FilePath $exe -PassThru -ErrorAction Stop }
+        if ($p.WaitForExit(900000)) { Write-Item "    exit code $($p.ExitCode)" } else { Write-Warn 'still running after 15 minutes, moving on' }
+    } catch { Write-Warn "failed: $($_.Exception.Message)" }
+}
+
+# ------------------------------------------------------------------ file helpers
+function Get-FolderSizeGB([string]$Path) {
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    return [math]::Round(($sum / 1GB), 2)
+}
+
+function Remove-PathSafely([string]$Path) {
+    $p = Expand-PathText $Path
+    if (-not (Test-Path -LiteralPath $p)) { return }
+    # Refuse obviously dangerous targets.
+    $blocked = @($env:SystemDrive + '\', $env:WINDIR, $env:USERPROFILE, ${env:ProgramFiles}, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:APPDATA, $env:LOCALAPPDATA) |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    if ($blocked -contains $p.TrimEnd('\')) { Write-Warn "refusing to delete protected folder $p"; return }
+    Write-Plan "delete $p"
+    if (-not $Apply) { return }
+    if (Test-Path -LiteralPath $p -PathType Container) { cmd.exe /c "rd /s /q `"$p`"" 2>$null }
+    else { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $p) { Write-Warn "partly deleted (files in use): $p" }
+}
+
+function Clear-FolderContent([string]$Path) {
+    $p = Expand-PathText $Path
+    if (-not (Test-Path -LiteralPath $p)) { return }
+    Write-Plan "empty $p"
+    if ($Apply) { Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# ================================================================== SCAN MODE
+if ($Scan) {
+    $out = Join-Path $Root 'scan-report.txt'
+    Write-Host "Scanning (read-only)... this can take a few minutes." -ForegroundColor Cyan
+    & {
+        Write-Output '===== SYSTEM ====='
+        Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, LastBootUpTime,
+            @{ n = 'RAM_GB'; e = { [math]::Round($_.TotalVisibleMemorySize / 1MB, 1) } } | Format-List
+        Get-PSDrive -PSProvider FileSystem | Where-Object Used | Select-Object Name,
+            @{ n = 'UsedGB'; e = { [math]::Round($_.Used / 1GB) } }, @{ n = 'FreeGB'; e = { [math]::Round($_.Free / 1GB) } } | Format-Table -AutoSize
+
+        Write-Output '===== INSTALLED PROGRAMS (biggest first) ====='
+        Get-InstalledProgram | Select-Object DisplayName, Publisher, InstallDate,
+            @{ n = 'MB'; e = { [int]($_.EstimatedSize / 1KB) } } | Sort-Object MB -Descending | Format-Table -AutoSize
+
+        Write-Output '===== STORE APPS ====='
+        Get-AppxPackage | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' } | Select-Object Name | Sort-Object Name | Format-Table -AutoSize
+
+        Write-Output '===== STARTUP ITEMS ====='
+        Get-CimInstance Win32_StartupCommand | Select-Object Name, Command, Location | Format-Table -AutoSize -Wrap
+
+        Write-Output '===== AUTO-START SERVICES (non-Microsoft) ====='
+        Get-CimInstance Win32_Service | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName -notmatch '(?i)\\Windows\\(system32|SysWOW64)\\svchost' } |
+            Select-Object Name, DisplayName, State | Sort-Object DisplayName | Format-Table -AutoSize
+
+        Write-Output '===== TOP PROCESSES BY RAM ====='
+        Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Name, @{ n = 'RAM_MB'; e = { [int]($_.WorkingSet64 / 1MB) } } | Format-Table -AutoSize
+
+        if ($NoFolderSizes) { return }
+        Write-Output '===== BIGGEST FOLDERS ====='
+        $roots = @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, ${env:ProgramFiles}, ${env:ProgramFiles(x86)}, $env:ProgramData) | Where-Object { $_ -and (Test-Path $_) }
+        $rows = foreach ($r in $roots) {
+            Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                [pscustomobject]@{ GB = (Get-FolderSizeGB $_.FullName); Path = $_.FullName }
+            }
+        }
+        $rows | Where-Object GB -ge 0.5 | Sort-Object GB -Descending | Format-Table -AutoSize
+    } *>&1 | Out-String -Width 300 | Set-Content -Encoding UTF8 $out
+    Write-Host "Report saved to $out" -ForegroundColor Green
+    return
+}
+
+# ================================================================== PLAN / APPLY MODE
+if (-not (Test-Path $Config)) {
+    Write-Host "No config found at $Config" -ForegroundColor Red
+    Write-Host "Copy debloat.example.json to debloat.json, edit it, and run again. Tip: run with -Scan first."
+    exit 1
+}
+try { $cfg = Get-Content $Config -Raw | ConvertFrom-Json } catch { Write-Host "Config is not valid JSON: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+
+if ($Apply) {
+    if (-not (Test-IsAdmin)) { Write-Host 'Run PowerShell as Administrator to use -Apply.' -ForegroundColor Red; exit 1 }
+    if (-not $Force) {
+        Write-Host "This will make the changes in $Config. Type YES to continue" -ForegroundColor Yellow
+        if ((Read-Host) -ne 'YES') { Write-Host 'Cancelled.'; exit 0 }
+    }
+    Start-Transcript -Path (Join-Path $Root ("debloat-log-{0:yyyyMMdd-HHmm}.txt" -f (Get-Date))) | Out-Null
+} else {
+    Write-Host 'DRY RUN - nothing will be changed. Add -Apply to make the changes.' -ForegroundColor Yellow
+}
+$freeBefore = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
+
+if ($Apply -and $cfg.createRestorePoint -ne $false) {
+    Write-Section 'Restore point'
+    try {
+        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
+        Checkpoint-Computer -Description 'Before pc-debloat' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        Write-Item 'restore point created'
+    } catch { Write-Warn "no new restore point: $($_.Exception.Message)" }
+}
+
+# ---------------------------------------------------------------- close processes
+if ($cfg.closeProcesses) {
+    Write-Section 'Close running apps'
+    foreach ($n in $cfg.closeProcesses) {
+        $procs = Get-Process -Name $n -ErrorAction SilentlyContinue
+        if ($procs) { Write-Plan "close $n"; if ($Apply) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue } }
+    }
+}
+
+# ---------------------------------------------------------------- startup items
+if ($cfg.disableStartup) {
+    Write-Section 'Startup items -> disabled'
+    $approved = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
+    )
+    $disabledValue = [byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    foreach ($name in $cfg.disableStartup) {
+        $found = $false
+        foreach ($k in $approved) {
+            $item = Get-Item $k -ErrorAction SilentlyContinue
+            if ($item -and ($item.GetValueNames() | Where-Object { $_ -like $name })) {
+                foreach ($v in ($item.GetValueNames() | Where-Object { $_ -like $name })) {
+                    $found = $true; Write-Plan "disable startup '$v'"
+                    if ($Apply) { Set-ItemProperty $k -Name $v -Value $disabledValue }
+                }
+            }
+        }
+        if (-not $found) { Write-Item "(no startup item named '$name')" }
+    }
+}
+
+# ---------------------------------------------------------------- services
+if ($cfg.disableServices) {
+    Write-Section 'Background services -> disabled'
+    foreach ($pattern in $cfg.disableServices) {
+        $svcs = Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like $pattern -or $_.DisplayName -like $pattern }
+        if (-not $svcs) { Write-Item "(no service matching '$pattern')" }
+        foreach ($s in $svcs) {
+            Write-Plan "disable service '$($s.DisplayName)'"
+            if ($Apply) { Stop-Service $s.Name -Force -ErrorAction SilentlyContinue; Set-Service $s.Name -StartupType Disabled -ErrorAction SilentlyContinue }
+        }
+    }
+}
+if ($cfg.disableScheduledTasks) {
+    Write-Section 'Scheduled tasks -> disabled'
+    foreach ($pattern in $cfg.disableScheduledTasks) {
+        $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like $pattern -and $_.State -ne 'Disabled' }
+        foreach ($t in $tasks) { Write-Plan "disable task '$($t.TaskName)'"; if ($Apply) { $t | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null } }
+    }
+}
+
+# ---------------------------------------------------------------- programs
+if ($cfg.uninstallPrograms) {
+    Write-Section 'Uninstall programs'
+    $installed = @(Get-InstalledProgram)
+    foreach ($rx in $cfg.uninstallPrograms) {
+        $hits = @($installed | Where-Object { $_.DisplayName -match $rx })
+        if (-not $hits) { Write-Item "(nothing installed matching '$rx')"; continue }
+        foreach ($h in $hits) { Invoke-ProgramUninstall $h }
+    }
+}
+if ($cfg.removeStoreApps) {
+    Write-Section 'Remove Store apps'
+    foreach ($pattern in $cfg.removeStoreApps) {
+        $pkgs = Get-AppxPackage -Name $pattern -ErrorAction SilentlyContinue
+        if (-not $pkgs) { Write-Item "(no Store app matching '$pattern')" }
+        foreach ($p in $pkgs) { Write-Plan "remove Store app $($p.Name)"; if ($Apply) { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue } }
+    }
+}
+
+# ---------------------------------------------------------------- paths
+if ($cfg.deletePaths) {
+    Write-Section 'Delete folders and files'
+    foreach ($p in $cfg.deletePaths) { Remove-PathSafely $p }
+}
+
+# ---------------------------------------------------------------- cleanup
+$c = $cfg.cleanup
+if ($c) {
+    Write-Section 'Cleanup'
+    if ($c.tempFiles) { Clear-FolderContent $env:TEMP; Clear-FolderContent "$env:WINDIR\Temp" }
+    if ($c.recycleBin) { Write-Plan 'empty the Recycle Bin'; if ($Apply) { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } }
+    if ($c.devCaches) {
+        if (Get-Command npm -ErrorAction SilentlyContinue) { Write-Plan 'npm cache clean'; if ($Apply) { npm cache clean --force 2>$null | Out-Null } }
+        if (Get-Command dotnet -ErrorAction SilentlyContinue) { Write-Plan 'clear NuGet caches'; if ($Apply) { dotnet nuget locals all --clear 2>$null | Out-Null } }
+        foreach ($p in "$env:LOCALAPPDATA\npm-cache", "$env:USERPROFILE\.gradle\caches", "$env:USERPROFILE\.m2\repository", "$env:LOCALAPPDATA\pip\Cache", "$env:LOCALAPPDATA\Yarn\Cache") { Remove-PathSafely $p }
+    }
+    if ($c.dockerPrune) {
+        $docker = Get-Command docker -ErrorAction SilentlyContinue
+        if ($docker) {
+            & docker info *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Plan 'docker: remove stopped containers, unused images and build cache (volumes are kept)'
+                if ($Apply) { docker container prune -f | Out-Null; docker image prune -a -f | Out-Null; docker builder prune -a -f | Out-Null }
+            } else { Write-Warn 'Docker is not running - start Docker Desktop to prune it' }
+        }
+    }
+    if ($c.downloadsInstallers) {
+        $dl = Join-Path $env:USERPROFILE 'Downloads'
+        Get-ChildItem $dl -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe', '.msi', '.crdownload' -or $_.Name -like '~$*' } |
+            ForEach-Object { Remove-PathSafely $_.FullName }
+    }
+    if ($c.downloadsDuplicates) {
+        $dl = Join-Path $env:USERPROFILE 'Downloads'
+        foreach ($f in Get-ChildItem $dl -File -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -match ' \(\d+\)$' }) {
+            $orig = Join-Path $dl (($f.BaseName -replace ' \(\d+\)$', '') + $f.Extension)
+            if ((Test-Path $orig) -and (Get-Item $orig).Length -eq $f.Length) { Remove-PathSafely $f.FullName }
+        }
+    }
+    if ($c.disableHibernation) { Write-Plan 'turn off hibernation (removes hiberfil.sys)'; if ($Apply) { powercfg.exe /h off } }
+    if ($c.windowsUpdateCleanup) {
+        Remove-PathSafely "$env:SystemDrive\`$WinREAgent"
+        Write-Plan 'clean up the Windows component store (DISM, can take 10+ minutes)'
+        if ($Apply) { Dism.exe /Online /Cleanup-Image /StartComponentCleanup /Quiet }
+    }
+}
+
+# ---------------------------------------------------------------- WSL limits
+if ($cfg.wslConfig -and $cfg.wslConfig.memory) {
+    Write-Section 'WSL / Docker resource limit'
+    $wc = Join-Path $env:USERPROFILE '.wslconfig'
+    Write-Plan "write $wc (memory=$($cfg.wslConfig.memory), processors=$($cfg.wslConfig.processors))"
+    if ($Apply) {
+        if (Test-Path $wc) { Copy-Item $wc "$wc.bak" -Force }
+        $lines = @('[wsl2]', "memory=$($cfg.wslConfig.memory)")
+        if ($cfg.wslConfig.processors) { $lines += "processors=$($cfg.wslConfig.processors)" }
+        $lines | Set-Content $wc -Encoding ascii
+    }
+}
+
+# ---------------------------------------------------------------- summary
+Write-Section 'Done'
+if ($Apply) {
+    $freeAfter = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
+    Write-Item ('Free space: {0:N0} GB -> {1:N0} GB (+{2:N0} GB)' -f ($freeBefore / 1GB), ($freeAfter / 1GB), (($freeAfter - $freeBefore) / 1GB))
+    Write-Item 'Restart Windows to finish.'
+    Stop-Transcript | Out-Null
+} else {
+    Write-Item 'That was a dry run. Check the list above, then run again with -Apply as Administrator.'
+}

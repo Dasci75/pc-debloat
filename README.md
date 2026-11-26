@@ -1,0 +1,69 @@
+# pc-debloat
+
+A **safe, config-driven** PowerShell script to clean up a slow or full Windows PC.
+
+> **Windows 10 / 11 only.** Scans your whole PC, then removes only what you choose.
+
+It was written after cleaning up a real laptop (free space went from 118 GB to 456 GB), but unlike most debloat scripts it **removes nothing you didn't explicitly list**.
+
+- **Scan first:** `-Scan` writes a read-only report of installed programs (with size), startup items, background services, RAM hogs and the biggest folders.
+- **Dry run by default:** without `-Apply` the script only prints what it *would* do.
+- **You choose:** everything is driven by your own `debloat.json`. There is no built-in "remove all of this" list.
+- **Safety nets:** a System Restore point before any change, a full log file, a "type YES" confirmation, and protected folders (Windows, Program Files, your profile root…) can never be deleted.
+
+## Usage
+
+Open **PowerShell as Administrator** in the folder with the script:
+
+```powershell
+# 0. Allow the script for this window only
+Set-ExecutionPolicy -Scope Process Bypass
+
+# 1. See what's on your PC (writes scan-report.txt, changes nothing)
+.\debloat.ps1 -Scan
+
+# 2. Make your own config and edit it
+Copy-Item debloat.example.json debloat.json
+notepad debloat.json
+
+# 3. Dry run: shows the plan, changes nothing
+.\debloat.ps1
+
+# 4. Do it
+.\debloat.ps1 -Apply
+```
+
+Restart Windows afterwards.
+
+## Config (`debloat.json`)
+
+| Key | What it does |
+|---|---|
+| `createRestorePoint` | Create a System Restore point first (default `true`). |
+| `closeProcesses` | Process names to close before uninstalling (e.g. `"Overwolf"`). |
+| `disableStartup` | Startup entries to turn off, as shown in Task Manager → Startup apps. Wildcards allowed. The app stays installed. |
+| `disableServices` | Services to stop and set to *Disabled* (name or display name, wildcards allowed). |
+| `disableScheduledTasks` | Scheduled tasks to disable (task name, wildcards allowed). |
+| `uninstallPrograms` | **Regular expressions** matched against the program name in *Installed apps*. Uninstalled silently (MSI, Inno Setup, NSIS, WiX bundles, Squirrel, Office language packs). Use `^` to anchor, e.g. `"^Wireshark"`. |
+| `removeStoreApps` | Store/AppX package names (wildcards allowed), e.g. `"Microsoft.BingNews"`. |
+| `deletePaths` | Folders or files to delete. `%LOCALAPPDATA%` and `$env:USERPROFILE` style variables work. |
+| `cleanup.tempFiles` | Empty your Temp folder and `C:\Windows\Temp`. |
+| `cleanup.recycleBin` | Empty the Recycle Bin. |
+| `cleanup.devCaches` | npm, NuGet, Gradle, Maven, pip and Yarn caches (they rebuild automatically). |
+| `cleanup.dockerPrune` | Remove stopped containers, unused images and build cache. **Volumes are kept.** Docker Desktop must be running. |
+| `cleanup.downloadsInstallers` | Delete `.exe`, `.msi` and unfinished downloads in your Downloads folder. |
+| `cleanup.downloadsDuplicates` | Delete `file (1).pdf` style copies when the original exists with the same size. |
+| `cleanup.disableHibernation` | Turn off hibernation (frees the size of `hiberfil.sys`, often 10+ GB). Only if you never use Hibernate. |
+| `cleanup.windowsUpdateCleanup` | Remove old Windows update files (DISM component cleanup). |
+| `wslConfig` | Set `memory` (e.g. `"8GB"`) and optionally `processors` to limit WSL2 and Docker Desktop. An existing `.wslconfig` is backed up. |
+
+## Tips
+
+- Check `scan-report.txt` for **big programs you forgot about**: old VMs, game launchers, course software, duplicate runtimes.
+- Turning off startup apps and background services usually helps speed more than uninstalling.
+- Some uninstallers ignore silent flags and still show a window: just click through it.
+- Something went wrong? *Control Panel → Recovery → Open System Restore* and pick the "Before pc-debloat" point.
+
+## Disclaimer
+
+Use at your own risk. Read the dry-run output before you add `-Apply`. MIT licensed.
