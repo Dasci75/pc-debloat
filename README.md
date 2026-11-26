@@ -9,7 +9,8 @@ It was written after cleaning up a real laptop (free space went from 118 GB to 4
 - **Scan first:** `-Scan` writes a read-only report of installed programs (with size), startup items, background services, RAM hogs and the biggest folders.
 - **Dry run by default:** without `-Apply` the script only prints what it *would* do.
 - **You choose:** everything is driven by your own `debloat.json`. There is no built-in "remove all of this" list.
-- **Safety nets:** a System Restore point before any change, a full log file, a "type YES" confirmation, and protected folders (Windows, Program Files, your profile root…) can never be deleted.
+- **Safety nets:** a System Restore point before any change, a full log file and a "type YES" confirmation.
+- **Windows stays bootable:** core parts of Windows are never shown and are refused even if you put them in the config by hand (see *What is protected*).
 
 ## Quick start (easiest)
 
@@ -50,6 +51,21 @@ Get-ChildItem -Recurse | Unblock-File
 ```
 
 Restart Windows afterwards.
+
+## What is protected
+
+Three levels, checked both in the checklists **and** again right before anything is changed (so a hand-written config can't get around them):
+
+| Level | What | Behaviour |
+|---|---|---|
+| **Always blocked** | Storage, chipset, firmware/BIOS, Thunderbolt and Intel ME drivers · Windows Defender · Windows Update · Visual C++ redistributables · .NET Framework · WebView2 · WSL · core Windows services (RPC, networking, audio, installer, security…) · Microsoft Store, App Installer and Windows framework apps · everything inside `C:\Windows`, `WindowsApps`, `ProgramData\Microsoft`, `Boot`, `Recovery`, `EFI` · `pagefile.sys` / `hiberfil.sys` · the root of `C:`, Program Files, your profile, Desktop and Documents | Never shown, never touched (`refusing: …`). Not even with `-Advanced`. |
+| **Advanced only** | Other drivers and runtimes (graphics, audio, Wi-Fi, Bluetooth, .NET runtimes, NVIDIA/Intel/Realtek/AMD software) · Windows/Microsoft services that are not core | Hidden by default (`skipped: …`). Run with `-Advanced` to see and remove them; they are marked *Careful*. |
+| **Normal** | Everything else: your apps, games, launchers, tray tools, third-party services | Shown in the checklists. |
+
+```powershell
+.\debloat.ps1 -Select -Advanced   # also show drivers/runtimes and Microsoft services
+.\debloat.ps1 -Apply  -Advanced   # and allow removing them
+```
 
 ## Config (`debloat.json`)
 

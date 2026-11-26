@@ -26,6 +26,11 @@
     Open checklists (installed programs, startup apps, services, Store apps, cleanup
     options) and save what you tick to the config file. Changes nothing on the PC.
 
+.PARAMETER Advanced
+    Also show (and allow) risky items: drivers, runtimes and Microsoft/Windows services.
+    Core Windows parts (storage/chipset/firmware drivers, Defender, Windows Update,
+    the Store, system folders) stay blocked even then.
+
 .PARAMETER Force
     Skip the "type YES" confirmation when using -Apply.
 
@@ -42,7 +47,8 @@ param(
     [switch]$Apply,
     [switch]$Force,
     [switch]$NoFolderSizes,
-    [switch]$Select
+    [switch]$Select,
+    [switch]$Advanced
 )
 
 $ErrorActionPreference = 'Continue'
@@ -115,6 +121,49 @@ function Invoke-ProgramUninstall($Program) {
     } catch { Write-Warn "failed: $($_.Exception.Message)" }
 }
 
+# ------------------------------------------------------------------ protection rules
+# ALWAYS blocked, even with -Advanced: removing these can stop Windows from booting,
+# or removes security, updates or the ability to install apps again.
+$CoreProgramRx = '(?i)rapid storage|optane|\bRST\b|storage controller|\bNVMe\b|\bAHCI\b|\bRAID\b|chipset|management engine|\bMEI\b|serial io|\bBIOS\b|\bUEFI\b|firmware|thunderbolt|Windows Defender|Microsoft Defender|Windows Update|Update Health Tools|Microsoft Edge WebView2|Microsoft Visual C\+\+ .*Redistributable|\.NET Framework|Windows Subsystem for Linux|Windows App Runtime'
+# Hidden unless -Advanced: removing them is possible but can break hardware or other apps.
+$RiskyProgramRx = '(?i)driver|redistributable|\bruntime\b|graphics|\baudio\b|wi-?fi|wireless|bluetooth|ethernet|touchpad|nvidia|realtek|\bintel\b|\bamd\b|radeon|dolby|synaptics'
+$CoreServiceNames = @(
+    'WinDefend', 'WdNisSvc', 'WdBoot', 'WdFilter', 'Sense', 'SecurityHealthService', 'wscsvc', 'mpssvc', 'BFE', 'SgrmBroker',
+    'wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'TrustedInstaller', 'BITS', 'CryptSvc', 'msiserver', 'AppXSvc', 'ClipSVC', 'InstallService',
+    'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'LSM', 'SamSs', 'KeyIso', 'VaultSvc', 'EventLog', 'Winmgmt', 'Schedule', 'ProfSvc',
+    'Power', 'PlugPlay', 'gpsvc', 'CoreMessagingRegistrar', 'SystemEventsBroker', 'StateRepository', 'TimeBrokerSvc', 'BrokerInfrastructure',
+    'Dhcp', 'Dnscache', 'nsi', 'NlaSvc', 'netprofm', 'WlanSvc', 'LanmanWorkstation', 'AudioSrv', 'AudioEndpointBuilder', 'Themes',
+    'iaStorAfsService', 'iaStorAVC', 'iaStorV', 'RstMwService', 'stornvme', 'storahci', 'VSS', 'swprv', 'Appinfo', 'TokenBroker', 'wlidsvc'
+)
+$CoreStoreAppRx = '(?i)^(Microsoft\.WindowsStore|Microsoft\.StorePurchaseApp|Microsoft\.DesktopAppInstaller|Microsoft\.SecHealthUI|Microsoft\.VCLibs.*|Microsoft\.UI\.Xaml.*|Microsoft\.NET\.Native.*|Microsoft\.WindowsAppRuntime.*|MicrosoftCorporationII\.WinAppRuntime.*|Microsoft\.Windows\..*|MicrosoftWindows\..*|Microsoft\.AAD\.BrokerPlugin|Microsoft\.AccountsControl|Microsoft\.LockApp|Microsoft\.Win32WebViewHost|windows\..*)$'
+
+function Get-ProgramProtection($Program) {
+    if ($Program.DisplayName -match $CoreProgramRx) { return 'core' }
+    if ($Program.DisplayName -match $RiskyProgramRx -or $Program.Publisher -match '(?i)^(Intel|NVIDIA|Realtek|Advanced Micro Devices|AMD)\b') { return 'risky' }
+    return ''
+}
+function Get-ServiceProtection($Service) {
+    if ($CoreServiceNames -contains $Service.Name) { return 'core' }
+    $path = [string]$Service.PathName
+    if ($path -match '(?i)\\Windows Defender\\|\\Microsoft\\Windows Defender') { return 'core' }
+    if ($path -match '(?i)\\Windows\\' -and $path -notmatch '(?i)\\DriverStore\\') { return 'risky' }
+    if ($path -match '(?i)Microsoft') { return 'risky' }
+    return ''
+}
+function Test-ProtectedPath([string]$Path) {
+    $full = $Path.TrimEnd('\')
+    try { $full = [IO.Path]::GetFullPath($full).TrimEnd('\') } catch { return $true }
+    $roots = @($env:SystemDrive, $env:WINDIR, $env:USERPROFILE, ${env:ProgramFiles}, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:APPDATA, $env:LOCALAPPDATA, "$env:USERPROFILE\Documents", "$env:USERPROFILE\Desktop") |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    if ($roots -contains $full) { return $true }
+    $neverInside = @($env:WINDIR, "${env:ProgramFiles}\WindowsApps", "${env:ProgramFiles}\Windows Defender", "${env:ProgramFiles}\Common Files\microsoft shared",
+        "$env:ProgramData\Microsoft", "$env:SystemDrive\Boot", "$env:SystemDrive\Recovery", "$env:SystemDrive\System Volume Information", "$env:SystemDrive\EFI") |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' }
+    foreach ($n in $neverInside) { if (($full + '\').StartsWith($n, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    if ($full -match '(?i)^[A-Z]:\\(pagefile|hiberfil|swapfile)\.sys$|^[A-Z]:\\bootmgr') { return $true }
+    return $false
+}
+
 # ------------------------------------------------------------------ file helpers
 function Get-FolderSizeGB([string]$Path) {
     $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
@@ -124,10 +173,7 @@ function Get-FolderSizeGB([string]$Path) {
 function Remove-PathSafely([string]$Path) {
     $p = Expand-PathText $Path
     if (-not (Test-Path -LiteralPath $p)) { return }
-    # Refuse obviously dangerous targets.
-    $blocked = @($env:SystemDrive + '\', $env:WINDIR, $env:USERPROFILE, ${env:ProgramFiles}, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:APPDATA, $env:LOCALAPPDATA) |
-        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
-    if ($blocked -contains $p.TrimEnd('\')) { Write-Warn "refusing to delete protected folder $p"; return }
+    if (Test-ProtectedPath $p) { Write-Warn "refusing: $p is a protected Windows/system location"; return }
     Write-Plan "delete $p"
     if (-not $Apply) { return }
     if (Test-Path -LiteralPath $p -PathType Container) { cmd.exe /c "rd /s /q `"$p`"" 2>$null }
@@ -161,9 +207,6 @@ function Select-FromList($Items, [string]$Title) {
     return @($Items | Out-GridView -Title $Title -PassThru)
 }
 
-function Test-RiskyProgram($Program) {
-    return ($Program.DisplayName -match '(?i)driver|redistributable|runtime|chipset|firmware|bios|graphics|audio|wi-?fi|bluetooth|touchpad|nvidia|realtek|intel\(r\)|amd ' )
-}
 
 if ($Select) {
     if (-not $env:PCDEBLOAT_AUTOSELECT -and -not (Get-Command Out-GridView -ErrorAction SilentlyContinue)) {
@@ -198,13 +241,16 @@ if ($Select) {
 
     # 1. Programs
     Write-Section 'Step 1/5: programs to uninstall'
-    $progs = Get-InstalledProgram | Sort-Object DisplayName -Unique | ForEach-Object {
+    $progs = Get-InstalledProgram | Sort-Object DisplayName -Unique | Where-Object {
+        $prot = Get-ProgramProtection $_
+        $prot -ne 'core' -and ($Advanced -or $prot -ne 'risky')
+    } | ForEach-Object {
         [pscustomobject]@{
             Name      = $_.DisplayName
             SizeMB    = [int]($_.EstimatedSize / 1KB)
             Publisher = $_.Publisher
             Installed = $_.InstallDate
-            Warning   = $(if (Test-RiskyProgram $_) { 'Careful: driver/runtime - only remove if you are sure' } else { '' })
+            Warning   = $(if ((Get-ProgramProtection $_) -eq 'risky') { 'Careful: driver/runtime/system vendor - only remove if you are sure' } else { '' })
         }
     } | Sort-Object SizeMB -Descending
     $picked = Select-FromList $progs 'Step 1/5 - Tick the PROGRAMS to uninstall'
@@ -223,10 +269,11 @@ if ($Select) {
     # 3. Services (only third-party, auto-start)
     Write-Section 'Step 3/5: background services to disable'
     $svcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
-        $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notmatch '(?i)\\Windows\\(system32|SysWOW64)\\(svchost|lsass|services|spoolsv|SearchIndexer)'
+        $prot = Get-ServiceProtection $_
+        $_.StartMode -eq 'Auto' -and $_.PathName -and $prot -ne 'core' -and ($Advanced -or $prot -ne 'risky')
     } | ForEach-Object {
         [pscustomobject]@{ DisplayName = $_.DisplayName; Name = $_.Name; State = $_.State
-            Warning = $(if ($_.PathName -match '(?i)\\Windows\\|Microsoft|Windows Defender') { 'Careful: part of Windows/Microsoft' } else { '' })
+            Warning = $(if ((Get-ServiceProtection $_) -eq 'risky') { 'Careful: part of Windows/Microsoft' } else { '' })
             Program = $_.PathName }
     } | Sort-Object DisplayName)
     $picked = Select-FromList $svcs 'Step 3/5 - Tick the BACKGROUND SERVICES to disable (third-party services that start with Windows)'
@@ -235,7 +282,7 @@ if ($Select) {
 
     # 4. Store apps
     Write-Section 'Step 4/5: Store apps to remove'
-    $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' } |
+    $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' -and $_.Name -notmatch $CoreStoreAppRx } |
         Sort-Object Name -Unique | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Publisher = $_.PublisherId } })
     $picked = Select-FromList $appx 'Step 4/5 - Tick the STORE APPS to remove'
     $new.removeStoreApps = @($picked | ForEach-Object { $_.Name })
@@ -363,9 +410,12 @@ if ($cfg.disableStartup) {
 if ($cfg.disableServices) {
     Write-Section 'Background services -> disabled'
     foreach ($pattern in $cfg.disableServices) {
-        $svcs = Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like $pattern -or $_.DisplayName -like $pattern }
+        $svcs = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like $pattern -or $_.DisplayName -like $pattern }
         if (-not $svcs) { Write-Item "(no service matching '$pattern')" }
         foreach ($s in $svcs) {
+            $prot = Get-ServiceProtection $s
+            if ($prot -eq 'core') { Write-Warn "refusing: '$($s.DisplayName)' is a core Windows service"; continue }
+            if ($prot -eq 'risky' -and -not $Advanced) { Write-Warn "skipped: '$($s.DisplayName)' is a Windows/Microsoft service (use -Advanced to allow)"; continue }
             Write-Plan "disable service '$($s.DisplayName)'"
             if ($Apply) { Stop-Service $s.Name -Force -ErrorAction SilentlyContinue; Set-Service $s.Name -StartupType Disabled -ErrorAction SilentlyContinue }
         }
@@ -386,7 +436,12 @@ if ($cfg.uninstallPrograms) {
     foreach ($rx in $cfg.uninstallPrograms) {
         $hits = @($installed | Where-Object { $_.DisplayName -match $rx })
         if (-not $hits) { Write-Item "(nothing installed matching '$rx')"; continue }
-        foreach ($h in $hits) { Invoke-ProgramUninstall $h }
+        foreach ($h in $hits) {
+            $prot = Get-ProgramProtection $h
+            if ($prot -eq 'core') { Write-Warn "refusing: '$($h.DisplayName)' is needed by Windows or your hardware"; continue }
+            if ($prot -eq 'risky' -and -not $Advanced) { Write-Warn "skipped: '$($h.DisplayName)' looks like a driver/runtime (use -Advanced to allow)"; continue }
+            Invoke-ProgramUninstall $h
+        }
     }
 }
 if ($cfg.removeStoreApps) {
@@ -394,7 +449,10 @@ if ($cfg.removeStoreApps) {
     foreach ($pattern in $cfg.removeStoreApps) {
         $pkgs = Get-AppxPackage -Name $pattern -ErrorAction SilentlyContinue
         if (-not $pkgs) { Write-Item "(no Store app matching '$pattern')" }
-        foreach ($p in $pkgs) { Write-Plan "remove Store app $($p.Name)"; if ($Apply) { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue } }
+        foreach ($p in $pkgs) {
+            if ($p.Name -match $CoreStoreAppRx -or $p.SignatureKind -eq 'System') { Write-Warn "refusing: $($p.Name) is part of Windows"; continue }
+            Write-Plan "remove Store app $($p.Name)"; if ($Apply) { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue }
+        }
     }
 }
 

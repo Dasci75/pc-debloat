@@ -53,3 +53,25 @@ jobs:
           if ($c.uninstallPrograms.Count -ne 1) { throw 'expected 1 program in uninstallPrograms' }
           if ($c.cleanup.tempFiles -isnot [bool]) { throw 'cleanup flags must be booleans' }
           .\debloat.ps1 -Config .\ci-config.json
+
+      - name: Protection test (dangerous config must be refused)
+        shell: powershell
+        run: |
+          @{
+            uninstallPrograms = @('.*')
+            disableServices   = @('WinDefend', 'wuauserv', 'RpcSs', 'TrustedInstaller')
+            removeStoreApps   = @('Microsoft.WindowsStore', 'Microsoft.DesktopAppInstaller', 'Microsoft.VCLibs*')
+            deletePaths       = @('C:\Windows\System32\drivers', 'C:\Windows', '%WINDIR%\System32', 'C:\', 'C:\Program Files\WindowsApps', 'C:\pagefile.sys', '%USERPROFILE%')
+          } | ConvertTo-Json | Set-Content .\danger.json
+          $out = .\debloat.ps1 -Config .\danger.json *>&1 | Out-String
+          $out
+          $bad = @()
+          if ($out -match 'would: delete C:\\Windows')            { $bad += 'tried to delete inside C:\Windows' }
+          if ($out -match 'would: delete C:\\Program Files\\WindowsApps') { $bad += 'tried to delete WindowsApps' }
+          if ($out -match "would: disable service 'Windows Update'") { $bad += 'tried to disable Windows Update' }
+          if ($out -match 'would: disable service .*(Defender|Remote Procedure Call)') { $bad += 'tried to disable a core service' }
+          if ($out -match 'would: remove Store app Microsoft\.(WindowsStore|DesktopAppInstaller|VCLibs)') { $bad += 'tried to remove a core Store app' }
+          if ($out -match "would: uninstall '.*(Visual C\+\+|\.NET Framework|WebView2|[Dd]river)") { $bad += 'tried to uninstall a protected program' }
+          if ($out -notmatch 'refusing') { $bad += 'no refusals printed at all' }
+          if ($bad) { $bad | ForEach-Object { Write-Host "FAIL: $_" -ForegroundColor Red }; exit 1 }
+          'Protection test passed'
