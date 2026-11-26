@@ -42,16 +42,17 @@ jobs:
           if (-not (Test-Path .\scan-report.txt)) { exit 1 }
           Get-Content .\scan-report.txt -TotalCount 40
 
-      - name: Select mode (auto-picks the first item of every list) + dry run with the result
+      - name: Select mode (builds the window with the pre-ticked items, then dry run)
         shell: powershell
         env:
-          PCDEBLOAT_AUTOSELECT: first
+          PCDEBLOAT_AUTOSELECT: window
         run: |
           .\debloat.ps1 -Select -Config .\ci-config.json
           $c = Get-Content .\ci-config.json -Raw | ConvertFrom-Json
           $c | ConvertTo-Json -Depth 5
-          if ($c.uninstallPrograms.Count -ne 1) { throw 'expected 1 program in uninstallPrograms' }
-          if ($c.cleanup.tempFiles -isnot [bool]) { throw 'cleanup flags must be booleans' }
+          foreach ($k in 'uninstallPrograms','removeStoreApps','disableStartup','disableServices') { if ($c.$k -isnot [array] -and $null -ne $c.$k) { throw "$k must be a list" } }
+          if ($c.cleanup.tempFiles -ne $true) { throw 'tempFiles should be pre-ticked' }
+          if ($c.cleanup.disableHibernation -ne $false) { throw 'hibernation must not be pre-ticked' }
           .\debloat.ps1 -Config .\ci-config.json
 
       - name: Protection test (dangerous config must be refused)

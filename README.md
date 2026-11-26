@@ -19,7 +19,10 @@ It was written after cleaning up a real laptop (free space went from 118 GB to 4
    If SmartScreen warns you, click *More info* → *Run anyway*.
 3. In the menu, go through the options in order:
    - **1 Scan my PC**: makes a read-only report and opens it in Notepad.
-   - **2 Choose what to remove**: opens a checklist window for each step (programs, startup apps, background services, Store apps, cleanup options). Tick what you want gone (Ctrl+click for several, or type in the filter box) and click OK. Your choices are saved to `debloat.json`. Programs that look like drivers or runtimes, and Windows/Microsoft services, are marked *Careful*.
+   - **2 Choose what to remove**: opens one window with everything on your PC, grouped in *Programs*, *Store apps*, *Start with Windows*, *Background services* and *Cleanup*. For every row you see the size, when you **last used** it, **what it is** in plain words, and **why it is ticked**.
+     - **Pre-ticked for you:** Windows bloatware (News, Solitaire, Tips, Candy Crush, trial antivirus…), programs you have **not started for 6+ months**, updaters that don't need to run at startup, and safe cleanups (Temp, old Windows updates).
+     - **Bundled:** installer entries that belong to one product are shown as one row, e.g. *SQL Server (14 parts)*, *.NET 6 (runtimes, SDKs and packs)* or *National Instruments software (300 parts)*.
+     - Untick whatever you still want, then click **Save selection**. Buttons *Recommended only* and *Untick all* reset the list.
    - **4 Dry run**: shows exactly what would happen. Nothing is changed.
    - **5 Apply**: makes the changes (restore point first, then type `YES` to confirm).
 
@@ -62,7 +65,10 @@ Three levels, checked both in the checklists **and** again right before anything
 | **Advanced only** | Other drivers and runtimes (graphics, audio, Wi-Fi, Bluetooth, .NET runtimes, NVIDIA/Intel/Realtek/AMD software) · Windows/Microsoft services that are not core | Hidden by default (`skipped: …`). Run with `-Advanced` to see and remove them; they are marked *Careful*. |
 | **Normal** | Everything else: your apps, games, launchers, tray tools, third-party services | Shown in the checklists. |
 
+How "last used" works: Windows keeps a record of when each program last started (`C:\Windows\Prefetch`). The script matches each program's `.exe` files against it. That needs Administrator rights, which `RUN.cmd` asks for. Change the 6 months with `-UnusedDays 90` (or any number).
+
 ```powershell
+.\debloat.ps1 -Select -UnusedDays 90   # pre-tick programs unused for 3+ months
 .\debloat.ps1 -Select -Advanced   # also show drivers/runtimes and Microsoft services
 .\debloat.ps1 -Apply  -Advanced   # and allow removing them
 ```

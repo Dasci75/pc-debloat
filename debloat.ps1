@@ -31,6 +31,9 @@
     Core Windows parts (storage/chipset/firmware drivers, Defender, Windows Update,
     the Store, system folders) stay blocked even then.
 
+.PARAMETER UnusedDays
+    With -Select: programs not started for this many days are pre-ticked (default 180).
+
 .PARAMETER Force
     Skip the "type YES" confirmation when using -Apply.
 
@@ -48,7 +51,8 @@ param(
     [switch]$Force,
     [switch]$NoFolderSizes,
     [switch]$Select,
-    [switch]$Advanced
+    [switch]$Advanced,
+    [int]$UnusedDays = 180
 )
 
 $ErrorActionPreference = 'Continue'
@@ -190,114 +194,384 @@ function Clear-FolderContent([string]$Path) {
 
 # ================================================================== SELECT MODE
 $CleanupOptions = [ordered]@{
-    tempFiles            = 'Empty the Temp folders'
-    recycleBin           = 'Empty the Recycle Bin'
-    devCaches            = 'Developer caches: npm, NuGet, Gradle, Maven, pip, Yarn (rebuild automatically)'
-    dockerPrune          = 'Docker: remove unused images, stopped containers, build cache (volumes kept)'
-    downloadsInstallers  = 'Downloads: delete .exe / .msi installers and unfinished downloads'
-    downloadsDuplicates  = 'Downloads: delete "file (1).pdf" copies of identical files'
-    disableHibernation   = 'Turn off hibernation (frees hiberfil.sys, often 10+ GB)'
-    windowsUpdateCleanup = 'Remove old Windows update files (DISM cleanup)'
+    tempFiles            = @{ Text = 'Temporary files';           What = 'Leftover files apps and Windows no longer need (Temp folders).';                       Default = $true }
+    windowsUpdateCleanup = @{ Text = 'Old Windows update files';  What = 'Backups of updates that are already installed (DISM cleanup). Can take 10+ minutes.'; Default = $true }
+    recycleBin           = @{ Text = 'Recycle Bin';               What = 'Permanently empties the Recycle Bin.';                                                 Default = $false }
+    downloadsInstallers  = @{ Text = 'Installers in Downloads';   What = '.exe / .msi setup files and unfinished downloads in your Downloads folder.';           Default = $false }
+    downloadsDuplicates  = @{ Text = 'Duplicate downloads';       What = '"file (1).pdf" copies that are identical to the original file.';                       Default = $true }
+    devCaches            = @{ Text = 'Developer caches';          What = 'npm, NuGet, Gradle, Maven, pip and Yarn caches. They download again when needed.';     Default = $false }
+    dockerPrune          = @{ Text = 'Docker leftovers';          What = 'Unused images, stopped containers and build cache. Your volumes (data) are kept.';     Default = $false }
+    disableHibernation   = @{ Text = 'Hibernation file';          What = 'Turns off Hibernate and removes hiberfil.sys (often 10+ GB). Sleep still works.';      Default = $false }
 }
 
-function Select-FromList($Items, [string]$Title) {
-    # PCDEBLOAT_AUTOSELECT=first is used by the automated tests (no GUI there).
-    if ($env:PCDEBLOAT_AUTOSELECT -eq 'first') { return @($Items | Select-Object -First 1) }
-    if ($env:PCDEBLOAT_AUTOSELECT -eq 'none') { return @() }
-    return @($Items | Out-GridView -Title $Title -PassThru)
+# Windows / OEM bloatware (Store apps). Pre-ticked.
+$BloatStoreApps = [ordered]@{
+    'Microsoft.BingNews'                    = 'Microsoft News app (ads and news feed)'
+    'Microsoft.BingWeather'                 = 'MSN Weather app'
+    'Microsoft.BingSearch'                  = 'Bing search integration'
+    'Microsoft.GetHelp'                     = 'Microsoft "Get Help" support app'
+    'Microsoft.Getstarted'                  = 'Windows "Tips" app'
+    'Microsoft.MicrosoftSolitaireCollection'= 'Solitaire with ads'
+    'Microsoft.MicrosoftOfficeHub'          = '"Microsoft 365 / Office" promo hub (not Office itself)'
+    'Microsoft.People'                      = 'Old People (contacts) app'
+    'Microsoft.WindowsFeedbackHub'          = 'Feedback Hub (send feedback to Microsoft)'
+    'Microsoft.WindowsMaps'                 = 'Windows Maps app'
+    'Microsoft.ZuneVideo'                   = 'Old "Movies & TV" app'
+    'Microsoft.MixedReality.Portal'         = 'Mixed Reality Portal (VR headsets only)'
+    'Microsoft.Microsoft3DViewer'           = '3D Viewer'
+    'Microsoft.3DBuilder'                   = '3D Builder'
+    'Microsoft.SkypeApp'                    = 'Skype (discontinued)'
+    'Microsoft.MicrosoftStickyNotes'        = $null
+    'Microsoft.PowerAutomateDesktop'        = 'Power Automate Desktop (automation tool)'
+    'Microsoft.Todos'                       = $null
+    'Microsoft.549981C3F5F10'               = 'Cortana (discontinued)'
+    'Clipchamp.Clipchamp'                   = 'Clipchamp video editor'
+    'MicrosoftTeams'                        = 'Teams (free/personal) chat app'
+    'MicrosoftCorporationII.MicrosoftFamily'= 'Microsoft Family Safety'
+    'MicrosoftCorporationII.QuickAssist'    = $null
+    'Microsoft.OutlookForWindows'           = $null
+    'Microsoft.Windows.DevHome'             = 'Dev Home (developer dashboard)'
+    'Microsoft.BingTranslator'              = 'Bing Translator'
+    'king.com.*'                            = 'Candy Crush and other King games (preinstalled ads)'
+    '*Disney*'                              = 'Disney+ promo app'
+    '*SpotifyMusic*'                        = $null
+    '*TikTok*'                              = 'TikTok promo app'
+    '*Facebook*'                            = 'Facebook promo app'
+    '*Instagram*'                           = 'Instagram promo app'
+    '*AmazonPrimeVideo*'                    = 'Prime Video promo app'
+    '*LinkedIn*'                            = 'LinkedIn promo app'
+    '*McAfee*'                              = 'McAfee trial (preinstalled)'
+    '*ExpressVPN*'                          = 'ExpressVPN trial (preinstalled)'
+    '*Booking*'                             = 'Booking.com promo app'
 }
 
+# Short explanations for well-known programs. Key = regex on the name.
+$KnownPrograms = [ordered]@{
+    'BlueStacks|MSI App Player'         = 'Android emulator (runs phone apps/games on PC)'
+    'VirtualBox'                        = 'Runs virtual machines (other operating systems in a window)'
+    'VMware'                            = 'Runs virtual machines'
+    'Steam$|^Steam '                    = 'Steam game store and launcher'
+    'Epic Games'                        = 'Epic Games launcher (Fortnite etc.)'
+    'Ubisoft Connect'                   = 'Ubisoft game launcher'
+    'Battle\.net'                       = 'Blizzard game launcher'
+    'EA app|Origin'                     = 'EA game launcher'
+    'Riot'                              = 'Riot Games launcher (League, VALORANT)'
+    'Discord'                           = 'Chat app for gamers and communities'
+    'Spotify'                           = 'Music streaming app'
+    'Zoom'                              = 'Video meetings'
+    'Skype'                             = 'Video calls (discontinued by Microsoft)'
+    'Silverlight'                       = 'Old browser plugin, dead since 2021'
+    'Adobe Acrobat|Adobe Reader'        = 'PDF reader'
+    'Adobe Flash'                       = 'Old browser plugin, dead since 2020'
+    'Java|JDK|JRE'                      = 'Java runtime/development kit (needed by Java programs)'
+    'Python'                            = 'Python programming language'
+    'Node\.js'                          = 'JavaScript runtime for developers'
+    'Git$|^Git '                        = 'Version control tool for developers'
+    'Docker'                            = 'Runs containers (developer tool)'
+    'Visual Studio Code'                = 'Code editor'
+    'Visual Studio'                     = 'Microsoft IDE for developers'
+    'SQL Server'                        = 'Microsoft database server (developers)'
+    'SQL Server Management Studio|SSMS' = 'Tool to manage SQL Server databases'
+    'MySQL'                             = 'Database server/tools (developers)'
+    'MongoDB'                           = 'Database server/tools (developers)'
+    'Wireshark|Npcap|USBPcap'           = 'Network traffic analyzer (networking courses)'
+    'Nmap'                              = 'Network scanner'
+    'Packet Tracer'                     = 'Cisco network simulator (networking courses)'
+    'National Instruments|^NI |LabVIEW|Multisim' = 'National Instruments lab/electronics software (school courses)'
+    'Unity'                             = 'Game engine'
+    'Blender'                           = '3D modelling software'
+    'OBS'                               = 'Screen recording and streaming'
+    'WinRAR|7-Zip'                      = 'Archive (zip/rar) tool'
+    'CCleaner'                          = 'Cleanup tool (not needed with this script)'
+    'McAfee'                            = 'Antivirus trial, often preinstalled'
+    'Norton'                            = 'Antivirus (Windows Defender is already built in)'
+    'Avast|AVG'                         = 'Antivirus (Windows Defender is already built in)'
+    'Malwarebytes'                      = 'Anti-malware scanner'
+    'WildTangent'                       = 'Preinstalled games/ads'
+    'Teams Machine-Wide'                = 'Old Teams installer, replaced by the new Teams'
+    'OneDrive'                          = 'Microsoft cloud storage sync'
+    'Office|Microsoft 365'              = 'Microsoft Office (Word, Excel, ...)'
+    'Chrome'                            = 'Google Chrome browser'
+    'Firefox'                           = 'Firefox browser'
+    'Opera'                             = 'Opera browser'
+    'Overwolf'                          = 'In-game overlay platform'
+    'Medal'                             = 'Game clip recorder'
+    'Logitech|LGHUB|G HUB'              = 'Logitech mouse/keyboard software'
+    'Razer'                             = 'Razer device software'
+    'Corsair|iCUE'                      = 'Corsair device software'
+    'TeamViewer|AnyDesk|RustDesk|Remote Desktop' = 'Remote access - others can control this PC. Remove if you do not use it'
+}
+
+# Groups of installer entries that belong to one product.
+$ProgramFamilies = [ordered]@{
+    '^(Microsoft )?SQL Server (\d{4})|^Microsoft SQL Server (\d{4})|^SQL Server Management Studio|^SSMS |Visual Studio 2017 Isolated Shell for SSMS|^Integration Services$|^Browser for SQL Server' = 'Microsoft SQL Server + tools'
+    '^MySQL'                                   = 'MySQL'
+    '^MongoDB'                                 = 'MongoDB'
+    '^NI[ -]|National Instruments|LabVIEW|^Reset NI Config|^Math Kernel Libraries' = 'National Instruments software'
+    '^Microsoft (\.NET|ASP\.NET Core|Windows Desktop) .*\b(\d+)\.0\.\d+'          = '.NET'
+    '^Windows Software Development Kit|^Windows App Certification Kit|^WPTx64|^Kits Configuration|^Windows SDK' = 'Windows SDK (developer kit)'
+    '^Epic (Games|Online)|^Launcher Prerequisites'                                = 'Epic Games launcher'
+    '^Microsoft Network Monitor'               = 'Microsoft Network Monitor'
+    '^NVIDIA'                                  = 'NVIDIA graphics driver and tools'
+    '^Intel\(R\)'                              = 'Intel drivers and tools'
+    '^Realtek'                                 = 'Realtek drivers'
+    '^GDR \d+ for SQL Server'                  = 'Microsoft SQL Server + tools'
+}
+
+function Get-FamilyName($Program) {
+    foreach ($rx in $ProgramFamilies.Keys) {
+        if ($Program.DisplayName -match $rx) {
+            $fam = $ProgramFamilies[$rx]
+            if ($fam -eq '.NET' -and $Program.DisplayName -match '\b(\d+)\.0\.\d+') { return ".NET $($Matches[1]) (runtimes, SDKs and packs)" }
+            return $fam
+        }
+    }
+    if ($Program.Publisher -and $Program.Publisher -notmatch '(?i)^Microsoft') { return "$($Program.Publisher) (all products)" }
+    return $Program.DisplayName
+}
+
+function Get-ProgramDescription([string]$Name, [string]$Publisher) {
+    foreach ($rx in $KnownPrograms.Keys) { if ($Name -match "(?i)$rx") { return $KnownPrograms[$rx] } }
+    if ($Publisher) { return "Program by $Publisher" }
+    return 'Program (no publisher listed)'
+}
+
+function Get-PrefetchIndex {
+    # Windows records when each .exe last ran in C:\Windows\Prefetch (needs Administrator).
+    $idx = @{}
+    Get-ChildItem "$env:WINDIR\Prefetch\*.pf" -ErrorAction SilentlyContinue | ForEach-Object {
+        $exe = ($_.Name -replace '-[0-9A-F]{8}\.pf$', '').ToUpperInvariant()
+        if (-not $idx.ContainsKey($exe) -or $idx[$exe] -lt $_.LastWriteTime) { $idx[$exe] = $_.LastWriteTime }
+    }
+    return $idx
+}
+
+function Get-ProgramFolder($Program) {
+    $cands = @($Program.InstallLocation)
+    if ($Program.DisplayIcon) { $cands += (($Program.DisplayIcon -replace '"', '') -replace ',\s*-?\d+$', '') }
+    if ($Program.UninstallString -and $Program.UninstallString -notmatch '(?i)msiexec|Package Cache') {
+        $exe, $null = Split-CommandLine $Program.UninstallString
+        if ($exe) { $cands += $exe }
+    }
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
+        $c = $c.Trim()
+        if (Test-Path -LiteralPath $c -PathType Leaf) { $c = Split-Path $c -Parent }
+        if ($c -match '(?i)InstallShield Installation Information|Package Cache|\\Installer\\|\\Uninstall') { continue }
+        if ((Test-Path -LiteralPath $c -PathType Container) -and -not (Test-ProtectedPath $c)) { return $c }
+    }
+    return $null
+}
+
+function Get-ProgramLastUsed($Program, $Prefetch) {
+    # Returns @{ Date = <datetime or $null>; HasExe = <bool> }
+    $folder = Get-ProgramFolder $Program
+    if (-not $folder) { return @{ Date = $null; HasExe = $false } }
+    $exes = @(Get-ChildItem -LiteralPath $folder -Filter *.exe -Recurse -Depth 2 -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch '(?i)^(unins|uninst|setup|install|update|crash|helper|elevat)' } | Select-Object -First 300)
+    $last = $null
+    foreach ($e in $exes) {
+        $k = $e.Name.ToUpperInvariant()
+        if ($Prefetch.ContainsKey($k) -and ($null -eq $last -or $Prefetch[$k] -gt $last)) { $last = $Prefetch[$k] }
+    }
+    return @{ Date = $last; HasExe = ($exes.Count -gt 0) }
+}
+
+function Format-Age($Date) {
+    if (-not $Date) { return 'no record' }
+    $d = ((Get-Date) - $Date).TotalDays
+    if ($d -lt 1) { return 'today' }
+    if ($d -lt 14) { return "$([int]$d) days ago" }
+    if ($d -lt 60) { return "$([int]($d / 7)) weeks ago" }
+    if ($d -lt 730) { return "$([int]($d / 30)) months ago" }
+    return "$([math]::Round($d / 365, 1)) years ago"
+}
+
+function ConvertTo-InstallDate($Text) {
+    if ($Text -match '^(\d{4})(\d{2})(\d{2})$') { try { return [datetime]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3]) } catch { return $null } }
+    return $null
+}
+
+function Get-SelectionRows {
+    # Builds every row shown in the selection window, with a recommendation and a reason.
+    $rows = New-Object System.Collections.Generic.List[object]
+    $prefetch = Get-PrefetchIndex
+    $haveUsage = $prefetch.Count -gt 0
+    $cutoff = (Get-Date).AddDays(-$UnusedDays)
+
+    # ---- programs, grouped per product
+    $progs = Get-InstalledProgram | Sort-Object DisplayName -Unique | Where-Object {
+        $prot = Get-ProgramProtection $_
+        $prot -ne 'core' -and ($Advanced -or $prot -ne 'risky')
+    }
+    foreach ($fam in ($progs | Group-Object { Get-FamilyName $_ })) {
+        $members = @($fam.Group)
+        $sizeMB = [int](($members | Measure-Object EstimatedSize -Sum).Sum / 1KB)
+        $last = $null; $anyExe = $false
+        foreach ($m in $members) {
+            $u = Get-ProgramLastUsed $m $prefetch
+            if ($u.HasExe) { $anyExe = $true }
+            if ($u.Date -and ($null -eq $last -or $u.Date -gt $last)) { $last = $u.Date }
+        }
+        $installed = ($members | ForEach-Object { ConvertTo-InstallDate $_.InstallDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1)
+        $name = if ($members.Count -gt 1) { "$($fam.Name)  ($($members.Count) parts)" } else { $members[0].DisplayName }
+        $what = Get-ProgramDescription $members[0].DisplayName $members[0].Publisher
+        if ($members.Count -gt 1) { $what = "$what. Includes: " + (($members.DisplayName | Select-Object -First 4) -join ', ') + $(if ($members.Count -gt 4) { ', ...' } else { '' }) }
+        $risky = ($members | Where-Object { (Get-ProgramProtection $_) -eq 'risky' })
+
+        $rec = $false; $why = ''
+        if ($what -match 'Preinstalled|trial|dead since|discontinued|replaced by') { $rec = $true; $why = 'Bloatware / outdated' }
+        elseif ($haveUsage -and $anyExe -and $last -and $last -lt $cutoff) { $rec = $true; $why = "Not used for $((Format-Age $last) -replace ' ago', '')" }
+        elseif ($haveUsage -and $anyExe -and -not $last -and $installed -and $installed -lt $cutoff) { $rec = $true; $why = "No use recorded, installed $(Format-Age $installed)" }
+        if ($risky) { $rec = $false; $why = 'Careful: driver/runtime - only if you are sure' }
+
+        $rows.Add([pscustomobject]@{
+            Group = 'Programs'; Name = $name; SizeMB = $sizeMB
+            LastUsed = $(if (-not $haveUsage) { 'unknown (run as admin)' } elseif ($anyExe) { Format-Age $last } else { '-' })
+            What = $what; Why = $why; Recommended = $rec
+            Kind = 'program'; Values = @($members | ForEach-Object { '^' + [regex]::Escape($_.DisplayName) + '$' })
+        })
+    }
+
+    # ---- Store apps
+    $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' -and $_.Name -notmatch $CoreStoreAppRx } | Sort-Object Name -Unique)
+    foreach ($a in $appx) {
+        $desc = $null; $bloat = $false
+        foreach ($k in $BloatStoreApps.Keys) { if ($a.Name -like $k) { $bloat = $null -ne $BloatStoreApps[$k]; $desc = $BloatStoreApps[$k]; break } }
+        if (-not $desc) { $desc = "Store app by $(($a.Publisher -replace '^CN=([^,]+).*$', '$1'))" }
+        $rows.Add([pscustomobject]@{
+            Group = 'Store apps'; Name = $a.Name; SizeMB = $null; LastUsed = '-'
+            What = $desc; Why = $(if ($bloat) { 'Windows bloatware' } else { '' }); Recommended = $bloat
+            Kind = 'appx'; Values = @($a.Name)
+        })
+    }
+
+    # ---- startup apps
+    foreach ($s in (Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue | Sort-Object Name -Unique)) {
+        if ($s.Name -match '(?i)SecurityHealth|Windows Defender|RtkAud|Vanguard') { continue }
+        $rec = $s.Name -match '(?i)update|updater|EdgeAutoLaunch|Acrobat Synchronizer|RegistrationWizard|EpicGamesLauncher|Battle\.net|Ubisoft|EADM|RiotClient|Overwolf|Medal'
+        $rows.Add([pscustomobject]@{
+            Group = 'Start with Windows'; Name = $s.Name; SizeMB = $null; LastUsed = '-'
+            What = "Starts automatically at login: $($s.Command)"; Why = $(if ($rec) { 'Not needed at startup (opens when you start it)' } else { '' })
+            Recommended = [bool]$rec; Kind = 'startup'; Values = @([Management.Automation.WildcardPattern]::Escape($s.Name))
+        })
+    }
+
+    # ---- services
+    foreach ($s in (Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName } | Sort-Object DisplayName)) {
+        $prot = Get-ServiceProtection $s
+        if ($prot -eq 'core' -or ($prot -eq 'risky' -and -not $Advanced)) { continue }
+        $rec = ($prot -eq '' -and $s.Name -match '(?i)update|updater|telemetry|ceip|crashhandler|bonjour|chromoting|AdobeARM')
+        $rows.Add([pscustomobject]@{
+            Group = 'Background services'; Name = $s.DisplayName; SizeMB = $null; LastUsed = $s.State
+            What = $(if ($s.Description) { ($s.Description -split '(?<=\.)\s')[0] } else { "Runs: $($s.PathName)" })
+            Why = $(if ($prot -eq 'risky') { 'Careful: part of Windows/Microsoft' } elseif ($rec) { 'Updater/telemetry - not needed all the time' } else { '' })
+            Recommended = [bool]$rec; Kind = 'service'; Values = @($s.Name)
+        })
+    }
+
+    # ---- cleanup
+    foreach ($k in $CleanupOptions.Keys) {
+        $o = $CleanupOptions[$k]
+        $rows.Add([pscustomobject]@{
+            Group = 'Cleanup'; Name = $o.Text; SizeMB = $null; LastUsed = '-'
+            What = $o.What; Why = $(if ($o.Default) { 'Safe to clean' } else { '' }); Recommended = [bool]$o.Default
+            Kind = 'cleanup'; Values = @($k)
+        })
+    }
+    return $rows
+}
+
+function Show-SelectionWindow($Rows, [switch]$BuildOnly) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'pc-debloat - choose what to remove'
+    $form.Size = New-Object System.Drawing.Size(1250, 780)
+    $form.StartPosition = 'CenterScreen'
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+
+    $info = New-Object System.Windows.Forms.Label
+    $info.Dock = 'Top'; $info.Height = 58; $info.Padding = New-Object System.Windows.Forms.Padding(8)
+    $info.Text = "Ticked = will be removed or turned off. We pre-ticked Windows bloatware, programs you have not used for $UnusedDays+ days, and safe cleanups.`r`n" +
+        "Untick anything you still want. Hover a row to see what it is. Nothing happens yet: after saving you get a dry run first."
+
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Dock = 'Fill'; $list.View = 'Details'; $list.CheckBoxes = $true; $list.FullRowSelect = $true
+    $list.ShowItemToolTips = $true; $list.ShowGroups = $true
+    foreach ($c in @(@('Name', 330), @('Size', 70), @('Last used', 110), @('What is this?', 460), @('Why ticked', 240))) { [void]$list.Columns.Add($c[0], $c[1]) }
+
+    $groups = @{}
+    foreach ($g in 'Programs', 'Store apps', 'Start with Windows', 'Background services', 'Cleanup') {
+        $groups[$g] = New-Object System.Windows.Forms.ListViewGroup($g, $g); [void]$list.Groups.Add($groups[$g])
+    }
+    foreach ($r in ($Rows | Sort-Object @{ e = { -not $_.Recommended } }, Name)) {
+        $size = if ($r.SizeMB) { if ($r.SizeMB -ge 1024) { '{0:N1} GB' -f ($r.SizeMB / 1024) } else { "$($r.SizeMB) MB" } } else { '' }
+        $item = New-Object System.Windows.Forms.ListViewItem -ArgumentList (, [string[]]@($r.Name, $size, $r.LastUsed, $r.What, $r.Why))
+        $item.Group = $groups[$r.Group]; $item.Checked = [bool]$r.Recommended; $item.Tag = $r
+        $item.ToolTipText = "$($r.Name)`n$($r.What)"
+        if ($r.Why -like 'Careful*') { $item.ForeColor = [System.Drawing.Color]::DarkOrange }
+        [void]$list.Items.Add($item)
+    }
+
+    $panel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $panel.Dock = 'Bottom'; $panel.Height = 46; $panel.FlowDirection = 'RightToLeft'; $panel.Padding = New-Object System.Windows.Forms.Padding(6)
+    $btnSave = New-Object System.Windows.Forms.Button; $btnSave.Text = 'Save selection'; $btnSave.Width = 140; $btnSave.DialogResult = 'OK'
+    $btnCancel = New-Object System.Windows.Forms.Button; $btnCancel.Text = 'Cancel'; $btnCancel.Width = 100; $btnCancel.DialogResult = 'Cancel'
+    $btnNone = New-Object System.Windows.Forms.Button; $btnNone.Text = 'Untick all'; $btnNone.Width = 100
+    $btnRec = New-Object System.Windows.Forms.Button; $btnRec.Text = 'Recommended only'; $btnRec.Width = 140
+    $btnNone.Add_Click({ foreach ($i in $list.Items) { $i.Checked = $false } })
+    $btnRec.Add_Click({ foreach ($i in $list.Items) { $i.Checked = [bool]$i.Tag.Recommended } })
+    $panel.Controls.AddRange(@($btnSave, $btnCancel, $btnNone, $btnRec))
+    $form.AcceptButton = $btnSave; $form.CancelButton = $btnCancel
+
+    $form.Controls.Add($list); $form.Controls.Add($panel); $form.Controls.Add($info)
+    if ($BuildOnly) { $form.Dispose(); return @($list.Items | Where-Object Checked | ForEach-Object { $_.Tag }) }   # used by the tests
+    if ($form.ShowDialog() -ne 'OK') { return $null }
+    return @($list.Items | Where-Object Checked | ForEach-Object { $_.Tag })
+}
 
 if ($Select) {
-    if (-not $env:PCDEBLOAT_AUTOSELECT -and -not (Get-Command Out-GridView -ErrorAction SilentlyContinue)) {
-        Write-Host 'Checklists need Windows PowerShell (powershell.exe). Use RUN.cmd, or edit debloat.json by hand.' -ForegroundColor Red
-        exit 1
+    if (-not (Test-IsAdmin)) { Write-Warn 'Not running as Administrator: "last used" dates are unknown, so nothing is pre-ticked as unused. Use RUN.cmd.' }
+    Write-Host 'Looking at your programs, apps, startup items and services... (about a minute)' -ForegroundColor Cyan
+    $rows = Get-SelectionRows
+
+    # PCDEBLOAT_AUTOSELECT is used by the automated tests (there is no screen there).
+    $picked = switch ($env:PCDEBLOAT_AUTOSELECT) {
+        'recommended' { @($rows | Where-Object Recommended) }
+        'window'      { Show-SelectionWindow $rows -BuildOnly }
+        'none'        { @() }
+        default       { Show-SelectionWindow $rows }
     }
-    # Start from the existing config, otherwise from the example, otherwise empty.
-    $example = Join-Path $Root 'debloat.example.json'
-    $cfg = $null
-    foreach ($f in @($Config, $example)) {
-        if (-not $cfg -and (Test-Path $f)) { try { $cfg = Get-Content $f -Raw | ConvertFrom-Json } catch { $cfg = $null } }
-    }
+    if ($null -eq $picked) { Write-Host 'Cancelled - nothing saved.' -ForegroundColor Yellow; return }
+
+    $old = $null
+    if (Test-Path $Config) { try { $old = Get-Content $Config -Raw | ConvertFrom-Json } catch { $old = $null } }
     $new = [ordered]@{
         createRestorePoint    = $true
         closeProcesses        = @()
-        disableStartup        = @()
-        disableServices       = @()
+        disableStartup        = @($picked | Where-Object Kind -eq 'startup' | ForEach-Object { $_.Values })
+        disableServices       = @($picked | Where-Object Kind -eq 'service' | ForEach-Object { $_.Values })
         disableScheduledTasks = @()
-        uninstallPrograms     = @()
-        removeStoreApps       = @()
+        uninstallPrograms     = @($picked | Where-Object Kind -eq 'program' | ForEach-Object { $_.Values })
+        removeStoreApps       = @($picked | Where-Object Kind -eq 'appx'    | ForEach-Object { $_.Values })
         deletePaths           = @()
         cleanup               = [ordered]@{}
         wslConfig             = [ordered]@{ memory = ''; processors = '' }
     }
-    if ($cfg) {
-        foreach ($k in 'createRestorePoint', 'closeProcesses', 'disableScheduledTasks', 'deletePaths') { if ($null -ne $cfg.$k) { $new[$k] = $cfg.$k } }
-        if ($cfg.wslConfig) { $new.wslConfig = $cfg.wslConfig }
+    foreach ($k in $CleanupOptions.Keys) { $new.cleanup[$k] = [bool]($picked | Where-Object { $_.Kind -eq 'cleanup' -and $_.Values -contains $k }) }
+    if ($old) {
+        # Keep the hand-written parts of an existing config.
+        foreach ($k in 'createRestorePoint', 'closeProcesses', 'disableScheduledTasks', 'deletePaths') { if ($null -ne $old.$k) { $new[$k] = $old.$k } }
+        if ($old.wslConfig) { $new.wslConfig = $old.wslConfig }
     }
-
-    Write-Host "`nA window opens for each step. Tick what you want gone (Ctrl+click for several, or use the filter box), then click OK." -ForegroundColor Cyan
-    Write-Host 'Want nothing from a step? Click Cancel. Nothing is changed on your PC now; your old choices are replaced by these.' -ForegroundColor Cyan
-
-    # 1. Programs
-    Write-Section 'Step 1/5: programs to uninstall'
-    $progs = Get-InstalledProgram | Sort-Object DisplayName -Unique | Where-Object {
-        $prot = Get-ProgramProtection $_
-        $prot -ne 'core' -and ($Advanced -or $prot -ne 'risky')
-    } | ForEach-Object {
-        [pscustomobject]@{
-            Name      = $_.DisplayName
-            SizeMB    = [int]($_.EstimatedSize / 1KB)
-            Publisher = $_.Publisher
-            Installed = $_.InstallDate
-            Warning   = $(if ((Get-ProgramProtection $_) -eq 'risky') { 'Careful: driver/runtime/system vendor - only remove if you are sure' } else { '' })
-        }
-    } | Sort-Object SizeMB -Descending
-    $picked = Select-FromList $progs 'Step 1/5 - Tick the PROGRAMS to uninstall'
-    $new.uninstallPrograms = @($picked | ForEach-Object { '^' + [regex]::Escape($_.Name) + '$' })
-    Write-Item "$($new.uninstallPrograms.Count) program(s) selected"
-
-    # 2. Startup apps
-    Write-Section 'Step 2/5: startup apps to turn off'
-    $startup = @(Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue | ForEach-Object {
-        [pscustomobject]@{ Name = $_.Name; Command = $_.Command; Location = $_.Location }
-    } | Sort-Object Name -Unique)
-    $picked = Select-FromList $startup 'Step 2/5 - Tick the STARTUP APPS that should not start with Windows (they stay installed)'
-    $new.disableStartup = @($picked | ForEach-Object { [Management.Automation.WildcardPattern]::Escape($_.Name) })
-    Write-Item "$($new.disableStartup.Count) startup app(s) selected"
-
-    # 3. Services (only third-party, auto-start)
-    Write-Section 'Step 3/5: background services to disable'
-    $svcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
-        $prot = Get-ServiceProtection $_
-        $_.StartMode -eq 'Auto' -and $_.PathName -and $prot -ne 'core' -and ($Advanced -or $prot -ne 'risky')
-    } | ForEach-Object {
-        [pscustomobject]@{ DisplayName = $_.DisplayName; Name = $_.Name; State = $_.State
-            Warning = $(if ((Get-ServiceProtection $_) -eq 'risky') { 'Careful: part of Windows/Microsoft' } else { '' })
-            Program = $_.PathName }
-    } | Sort-Object DisplayName)
-    $picked = Select-FromList $svcs 'Step 3/5 - Tick the BACKGROUND SERVICES to disable (third-party services that start with Windows)'
-    $new.disableServices = @($picked | ForEach-Object { $_.Name })
-    Write-Item "$($new.disableServices.Count) service(s) selected"
-
-    # 4. Store apps
-    Write-Section 'Step 4/5: Store apps to remove'
-    $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' -and $_.Name -notmatch $CoreStoreAppRx } |
-        Sort-Object Name -Unique | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Publisher = $_.PublisherId } })
-    $picked = Select-FromList $appx 'Step 4/5 - Tick the STORE APPS to remove'
-    $new.removeStoreApps = @($picked | ForEach-Object { $_.Name })
-    Write-Item "$($new.removeStoreApps.Count) Store app(s) selected"
-
-    # 5. Cleanup options
-    Write-Section 'Step 5/5: cleanup options'
-    $opts = $CleanupOptions.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Option = $_.Value; Key = $_.Key } }
-    $picked = Select-FromList $opts 'Step 5/5 - Tick the CLEANUP options you want'
-    foreach ($k in $CleanupOptions.Keys) { $new.cleanup[$k] = [bool]($picked | Where-Object Key -eq $k) }
-    Write-Item "$(@($picked).Count) cleanup option(s) selected"
-
     $new | ConvertTo-Json -Depth 5 | Set-Content -Path $Config -Encoding UTF8
-    Write-Host "`nSaved your choices to $Config" -ForegroundColor Green
-    Write-Host 'Next: run the dry run to see exactly what will happen.' -ForegroundColor Green
+
+    Write-Section 'Your selection'
+    foreach ($g in ($picked | Group-Object Group)) { Write-Item ("{0,-22} {1} item(s)" -f $g.Name, $g.Count) }
+    $gb = [math]::Round((($picked | Where-Object SizeMB | Measure-Object SizeMB -Sum).Sum / 1024), 1)
+    if ($gb) { Write-Item "Programs selected: about $gb GB" }
+    Write-Host "`nSaved to $Config. Next: run the dry run to see exactly what will happen." -ForegroundColor Green
     return
 }
 
