@@ -406,7 +406,7 @@ function Get-SelectionRows {
     }
     foreach ($fam in ($progs | Group-Object { Get-FamilyName $_ })) {
         $members = @($fam.Group)
-        $sizeMB = [int](($members | Measure-Object EstimatedSize -Sum).Sum / 1KB)
+        $sizeMB = [int](($members | ForEach-Object { [double]$_.EstimatedSize } | Measure-Object -Sum).Sum / 1KB)
         $last = $null; $anyExe = $false
         foreach ($m in $members) {
             $u = Get-ProgramLastUsed $m $prefetch
@@ -526,9 +526,10 @@ function Show-SelectionWindow($Rows, [switch]$BuildOnly) {
     $form.AcceptButton = $btnSave; $form.CancelButton = $btnCancel
 
     $form.Controls.Add($list); $form.Controls.Add($panel); $form.Controls.Add($info)
-    if ($BuildOnly) { $form.Dispose(); return @($list.Items | Where-Object Checked | ForEach-Object { $_.Tag }) }   # used by the tests
-    if ($form.ShowDialog() -ne 'OK') { return $null }
-    return @($list.Items | Where-Object Checked | ForEach-Object { $_.Tag })
+    if (-not $BuildOnly -and $form.ShowDialog() -ne 'OK') { $form.Dispose(); return $null }   # -BuildOnly is used by the tests
+    $checked = @($list.Items | Where-Object Checked | ForEach-Object { $_.Tag })
+    $form.Dispose()
+    return , $checked
 }
 
 if ($Select) {
@@ -538,9 +539,9 @@ if ($Select) {
 
     # PCDEBLOAT_AUTOSELECT is used by the automated tests (there is no screen there).
     $picked = switch ($env:PCDEBLOAT_AUTOSELECT) {
-        'recommended' { @($rows | Where-Object Recommended) }
+        'recommended' { , @($rows | Where-Object Recommended) }
         'window'      { Show-SelectionWindow $rows -BuildOnly }
-        'none'        { @() }
+        'none'        { , @() }
         default       { Show-SelectionWindow $rows }
     }
     if ($null -eq $picked) { Write-Host 'Cancelled - nothing saved.' -ForegroundColor Yellow; return }
@@ -569,7 +570,7 @@ if ($Select) {
 
     Write-Section 'Your selection'
     foreach ($g in ($picked | Group-Object Group)) { Write-Item ("{0,-22} {1} item(s)" -f $g.Name, $g.Count) }
-    $gb = [math]::Round((($picked | Where-Object SizeMB | Measure-Object SizeMB -Sum).Sum / 1024), 1)
+    $gb = [math]::Round((($picked | ForEach-Object { [double]$_.SizeMB } | Measure-Object -Sum).Sum / 1024), 1)
     if ($gb) { Write-Item "Programs selected: about $gb GB" }
     Write-Host "`nSaved to $Config. Next: run the dry run to see exactly what will happen." -ForegroundColor Green
     return
