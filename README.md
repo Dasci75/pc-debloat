@@ -11,13 +11,26 @@ It was written after cleaning up a real laptop (free space went from 118 GB to 4
 - **You choose:** everything is driven by your own `debloat.json`. There is no built-in "remove all of this" list.
 - **Safety nets:** a System Restore point before any change, a full log file, a "type YES" confirmation, and protected folders (Windows, Program Files, your profile root…) can never be deleted.
 
-## Usage
+## Quick start (easiest)
 
-Open **PowerShell as Administrator** in the folder with the script:
+1. Click the green **Code** button above → **Download ZIP**, and unzip it (for example to `C:\pc-debloat`).
+2. Double-click **`RUN.cmd`** and click **Yes** when Windows asks for Administrator rights.
+   If SmartScreen warns you, click *More info* → *Run anyway*.
+3. In the menu, go through the options in order:
+   - **1 Scan my PC**: makes a read-only report and opens it in Notepad.
+   - **2 Edit my config**: opens `debloat.json`. Keep only what *you* want removed and save.
+   - **3 Dry run**: shows exactly what would happen. Nothing is changed.
+   - **4 Apply**: makes the changes (restore point first, then type `YES` to confirm).
+4. Restart Windows.
+
+## Manual usage (PowerShell)
+
+Prefer typing commands? Open **PowerShell as Administrator** in the unzipped folder:
 
 ```powershell
-# 0. Allow the script for this window only
+# 0. Allow the script for this window only, and unblock the downloaded files
 Set-ExecutionPolicy -Scope Process Bypass
+Get-ChildItem -Recurse | Unblock-File
 
 # 1. See what's on your PC (writes scan-report.txt, changes nothing)
 .\debloat.ps1 -Scan
