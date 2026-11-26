@@ -22,11 +22,16 @@
 .PARAMETER NoFolderSizes
     With -Scan: skip measuring folder sizes (much faster).
 
+.PARAMETER Select
+    Open checklists (installed programs, startup apps, services, Store apps, cleanup
+    options) and save what you tick to the config file. Changes nothing on the PC.
+
 .PARAMETER Force
     Skip the "type YES" confirmation when using -Apply.
 
 .EXAMPLE
     .\debloat.ps1 -Scan
+    .\debloat.ps1 -Select             # tick what to remove
     .\debloat.ps1                     # dry run with debloat.json
     .\debloat.ps1 -Apply              # do it (run as Administrator)
 #>
@@ -36,7 +41,8 @@ param(
     [string]$Config,
     [switch]$Apply,
     [switch]$Force,
-    [switch]$NoFolderSizes
+    [switch]$NoFolderSizes,
+    [switch]$Select
 )
 
 $ErrorActionPreference = 'Continue'
@@ -134,6 +140,118 @@ function Clear-FolderContent([string]$Path) {
     if (-not (Test-Path -LiteralPath $p)) { return }
     Write-Plan "empty $p"
     if ($Apply) { Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# ================================================================== SELECT MODE
+$CleanupOptions = [ordered]@{
+    tempFiles            = 'Empty the Temp folders'
+    recycleBin           = 'Empty the Recycle Bin'
+    devCaches            = 'Developer caches: npm, NuGet, Gradle, Maven, pip, Yarn (rebuild automatically)'
+    dockerPrune          = 'Docker: remove unused images, stopped containers, build cache (volumes kept)'
+    downloadsInstallers  = 'Downloads: delete .exe / .msi installers and unfinished downloads'
+    downloadsDuplicates  = 'Downloads: delete "file (1).pdf" copies of identical files'
+    disableHibernation   = 'Turn off hibernation (frees hiberfil.sys, often 10+ GB)'
+    windowsUpdateCleanup = 'Remove old Windows update files (DISM cleanup)'
+}
+
+function Select-FromList($Items, [string]$Title) {
+    # PCDEBLOAT_AUTOSELECT=first is used by the automated tests (no GUI there).
+    if ($env:PCDEBLOAT_AUTOSELECT -eq 'first') { return @($Items | Select-Object -First 1) }
+    if ($env:PCDEBLOAT_AUTOSELECT -eq 'none') { return @() }
+    return @($Items | Out-GridView -Title $Title -PassThru)
+}
+
+function Test-RiskyProgram($Program) {
+    return ($Program.DisplayName -match '(?i)driver|redistributable|runtime|chipset|firmware|bios|graphics|audio|wi-?fi|bluetooth|touchpad|nvidia|realtek|intel\(r\)|amd ' )
+}
+
+if ($Select) {
+    if (-not $env:PCDEBLOAT_AUTOSELECT -and -not (Get-Command Out-GridView -ErrorAction SilentlyContinue)) {
+        Write-Host 'Checklists need Windows PowerShell (powershell.exe). Use RUN.cmd, or edit debloat.json by hand.' -ForegroundColor Red
+        exit 1
+    }
+    # Start from the existing config, otherwise from the example, otherwise empty.
+    $example = Join-Path $Root 'debloat.example.json'
+    $cfg = $null
+    foreach ($f in @($Config, $example)) {
+        if (-not $cfg -and (Test-Path $f)) { try { $cfg = Get-Content $f -Raw | ConvertFrom-Json } catch { $cfg = $null } }
+    }
+    $new = [ordered]@{
+        createRestorePoint    = $true
+        closeProcesses        = @()
+        disableStartup        = @()
+        disableServices       = @()
+        disableScheduledTasks = @()
+        uninstallPrograms     = @()
+        removeStoreApps       = @()
+        deletePaths           = @()
+        cleanup               = [ordered]@{}
+        wslConfig             = [ordered]@{ memory = ''; processors = '' }
+    }
+    if ($cfg) {
+        foreach ($k in 'createRestorePoint', 'closeProcesses', 'disableScheduledTasks', 'deletePaths') { if ($null -ne $cfg.$k) { $new[$k] = $cfg.$k } }
+        if ($cfg.wslConfig) { $new.wslConfig = $cfg.wslConfig }
+    }
+
+    Write-Host "`nA window opens for each step. Tick what you want gone (Ctrl+click for several, or use the filter box), then click OK." -ForegroundColor Cyan
+    Write-Host 'Want nothing from a step? Click Cancel. Nothing is changed on your PC now; your old choices are replaced by these.' -ForegroundColor Cyan
+
+    # 1. Programs
+    Write-Section 'Step 1/5: programs to uninstall'
+    $progs = Get-InstalledProgram | Sort-Object DisplayName -Unique | ForEach-Object {
+        [pscustomobject]@{
+            Name      = $_.DisplayName
+            SizeMB    = [int]($_.EstimatedSize / 1KB)
+            Publisher = $_.Publisher
+            Installed = $_.InstallDate
+            Warning   = $(if (Test-RiskyProgram $_) { 'Careful: driver/runtime - only remove if you are sure' } else { '' })
+        }
+    } | Sort-Object SizeMB -Descending
+    $picked = Select-FromList $progs 'Step 1/5 - Tick the PROGRAMS to uninstall'
+    $new.uninstallPrograms = @($picked | ForEach-Object { '^' + [regex]::Escape($_.Name) + '$' })
+    Write-Item "$($new.uninstallPrograms.Count) program(s) selected"
+
+    # 2. Startup apps
+    Write-Section 'Step 2/5: startup apps to turn off'
+    $startup = @(Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Command = $_.Command; Location = $_.Location }
+    } | Sort-Object Name -Unique)
+    $picked = Select-FromList $startup 'Step 2/5 - Tick the STARTUP APPS that should not start with Windows (they stay installed)'
+    $new.disableStartup = @($picked | ForEach-Object { [Management.Automation.WildcardPattern]::Escape($_.Name) })
+    Write-Item "$($new.disableStartup.Count) startup app(s) selected"
+
+    # 3. Services (only third-party, auto-start)
+    Write-Section 'Step 3/5: background services to disable'
+    $svcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
+        $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notmatch '(?i)\\Windows\\(system32|SysWOW64)\\(svchost|lsass|services|spoolsv|SearchIndexer)'
+    } | ForEach-Object {
+        [pscustomobject]@{ DisplayName = $_.DisplayName; Name = $_.Name; State = $_.State
+            Warning = $(if ($_.PathName -match '(?i)\\Windows\\|Microsoft|Windows Defender') { 'Careful: part of Windows/Microsoft' } else { '' })
+            Program = $_.PathName }
+    } | Sort-Object DisplayName)
+    $picked = Select-FromList $svcs 'Step 3/5 - Tick the BACKGROUND SERVICES to disable (third-party services that start with Windows)'
+    $new.disableServices = @($picked | ForEach-Object { $_.Name })
+    Write-Item "$($new.disableServices.Count) service(s) selected"
+
+    # 4. Store apps
+    Write-Section 'Step 4/5: Store apps to remove'
+    $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' } |
+        Sort-Object Name -Unique | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Publisher = $_.PublisherId } })
+    $picked = Select-FromList $appx 'Step 4/5 - Tick the STORE APPS to remove'
+    $new.removeStoreApps = @($picked | ForEach-Object { $_.Name })
+    Write-Item "$($new.removeStoreApps.Count) Store app(s) selected"
+
+    # 5. Cleanup options
+    Write-Section 'Step 5/5: cleanup options'
+    $opts = $CleanupOptions.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Option = $_.Value; Key = $_.Key } }
+    $picked = Select-FromList $opts 'Step 5/5 - Tick the CLEANUP options you want'
+    foreach ($k in $CleanupOptions.Keys) { $new.cleanup[$k] = [bool]($picked | Where-Object Key -eq $k) }
+    Write-Item "$(@($picked).Count) cleanup option(s) selected"
+
+    $new | ConvertTo-Json -Depth 5 | Set-Content -Path $Config -Encoding UTF8
+    Write-Host "`nSaved your choices to $Config" -ForegroundColor Green
+    Write-Host 'Next: run the dry run to see exactly what will happen.' -ForegroundColor Green
+    return
 }
 
 # ================================================================== SCAN MODE

@@ -22,13 +22,14 @@ echo  ==========================================
 echo   pc-debloat
 echo  ==========================================
 echo   1  Scan my PC          (read-only report)
-echo   2  Edit my config      (choose what to remove)
-echo   3  Dry run             (show the plan, change nothing)
-echo   4  Apply               (make the changes)
-echo   5  Exit
+echo   2  Choose what to remove  (checklists, easiest)
+echo   3  Edit config by hand (advanced)
+echo   4  Dry run             (show the plan, change nothing)
+echo   5  Apply               (make the changes)
+echo   6  Exit
 echo.
 set "choice="
-set /p "choice=Choose 1-5: "
+set /p "choice=Choose 1-6: "
 
 if "%choice%"=="1" (
   %PS% -Scan
@@ -36,18 +37,22 @@ if "%choice%"=="1" (
   goto menu
 )
 if "%choice%"=="2" (
+  %PS% -Select
+  goto menu
+)
+if "%choice%"=="3" (
   if not exist "%~dp0debloat.json" copy "%~dp0debloat.example.json" "%~dp0debloat.json" >nul
   start "" /wait notepad "%~dp0debloat.json"
   goto menu
 )
-if "%choice%"=="3" (
+if "%choice%"=="4" (
   %PS%
   goto menu
 )
-if "%choice%"=="4" (
+if "%choice%"=="5" (
   %PS% -Apply
   goto menu
 )
-if "%choice%"=="5" exit /b
-echo Please type a number from 1 to 5.
+if "%choice%"=="6" exit /b
+echo Please type a number from 1 to 6.
 goto menu

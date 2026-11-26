@@ -18,9 +18,11 @@ It was written after cleaning up a real laptop (free space went from 118 GB to 4
    If SmartScreen warns you, click *More info* → *Run anyway*.
 3. In the menu, go through the options in order:
    - **1 Scan my PC**: makes a read-only report and opens it in Notepad.
-   - **2 Edit my config**: opens `debloat.json`. Keep only what *you* want removed and save.
-   - **3 Dry run**: shows exactly what would happen. Nothing is changed.
-   - **4 Apply**: makes the changes (restore point first, then type `YES` to confirm).
+   - **2 Choose what to remove**: opens a checklist window for each step (programs, startup apps, background services, Store apps, cleanup options). Tick what you want gone (Ctrl+click for several, or type in the filter box) and click OK. Your choices are saved to `debloat.json`. Programs that look like drivers or runtimes, and Windows/Microsoft services, are marked *Careful*.
+   - **4 Dry run**: shows exactly what would happen. Nothing is changed.
+   - **5 Apply**: makes the changes (restore point first, then type `YES` to confirm).
+
+   Option **3 Edit config by hand** is for advanced users who want to write their own patterns (see *Config* below).
 4. Restart Windows.
 
 ## Manual usage (PowerShell)
@@ -35,9 +37,10 @@ Get-ChildItem -Recurse | Unblock-File
 # 1. See what's on your PC (writes scan-report.txt, changes nothing)
 .\debloat.ps1 -Scan
 
-# 2. Make your own config and edit it
-Copy-Item debloat.example.json debloat.json
-notepad debloat.json
+# 2. Tick what you want removed (checklists, saves debloat.json)
+.\debloat.ps1 -Select
+#    ...or write the config by hand:
+#    Copy-Item debloat.example.json debloat.json; notepad debloat.json
 
 # 3. Dry run: shows the plan, changes nothing
 .\debloat.ps1
